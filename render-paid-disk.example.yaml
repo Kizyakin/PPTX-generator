@@ -1,0 +1,24 @@
+# Optional example for a paid Render service with persistent storage.
+# Rename this file to render.yaml (replacing the free version) BEFORE creating the Blueprint
+# if you want provider settings/API key and generated jobs to survive redeploys/restarts.
+services:
+  - type: web
+    name: milestone-template-generator
+    runtime: python
+    plan: starter
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeployTrigger: commit
+    envVars:
+      - key: DATA_ROOT
+        value: /var/data
+      - key: APP_USERNAME
+        value: milestone
+      - key: APP_PASSWORD
+        sync: false
+    disk:
+      name: milestone-data
+      mountPath: /var/data
+      sizeGB: 1

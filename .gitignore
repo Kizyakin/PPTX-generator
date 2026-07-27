@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+data/*
+!data/.gitkeep
+.DS_Store
+
+# Render/local secrets
+.env
+.env.*
+!.env.example
+data/provider_settings.json
+data/jobs/

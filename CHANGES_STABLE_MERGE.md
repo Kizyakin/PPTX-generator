@@ -1,0 +1,37 @@
+# Stable merge 0.5
+
+Итог сравнения двух загруженных версий.
+
+## База
+В качестве основы взята MVP 0.4, потому что она содержит больше пользовательского функционала. Из MVP 0.1 перенесены полезные совместимые решения, которые не должны исчезать при обновлении.
+
+## Сохранённый функционал
+- анализ бренда и палитра из 6 цветов;
+- загрузка логотипа и 2–4 продуктов;
+- генерация Opening / Divider / Closing;
+- патч исходного PPTX без пересборки Slide Master и layouts;
+- Light / Dark / Glassmorphism;
+- очистка фона логотипа;
+- API key из UI без перезапуска;
+- OpenAI, Qwen, Gemini, xAI, WaveSpeed, Custom;
+- OpenRouter возвращён из старой версии;
+- WaveSpeed model catalogue и примерная стоимость;
+- ручное редактирование model/base URL/image endpoint.
+
+## Исправления стабильности
+1. WaveSpeed upload теперь читает `download_url` и совместим со старым `url`.
+2. WaveSpeed task POST не повторяется целиком при transient error, чтобы не создавать дублирующий платный prediction.
+3. Старый `.env` автоматически мигрируется в новую схему настроек.
+4. Настройки сохраняются атомарно; файл с ключом получает права 0600, где это поддерживается.
+5. xAI получает максимум 3 reference images.
+6. OpenRouter использует dedicated Image API с `input_references`; web search работает через Responses server tool с fallback на web plugin.
+7. Generic `sk-...` по-прежнему не угадывается как OpenAI: пользователь выбирает provider вручную, что безопаснее для Qwen/OpenRouter-compatible ключей.
+
+## Проверки
+- `python -m compileall app scripts` — OK;
+- `scripts/self_test.py` (PPTX patch integrity) — OK;
+- smoke-test key detection — OK;
+- smoke-test logo cleanup — OK;
+- FastAPI health/detect routes — OK.
+
+Реальные сетевые вызовы провайдеров не выполнялись: для них нужны пользовательские API keys, billing и региональные доступы.

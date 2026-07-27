@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from typing import Any
+import httpx
+
+from .provider_settings import ProviderSettings
+
+# Fallbacks are only shown when a live catalogue cannot be queried.
+# WaveSpeed prices below are base prices; the provider can charge more for larger/advanced settings.
+STATIC_MODELS: dict[str, list[dict[str, Any]]] = {
+    "openai": [
+        {"id": "gpt-image-2", "label": "GPT Image 2", "price": None, "price_note": "по тарифу OpenAI", "capability": "multi-reference edit"},
+    ],
+    "openrouter": [
+        {"id": "openai/gpt-image-2", "label": "GPT Image 2 via OpenRouter", "price": None, "price_note": "по тарифу OpenRouter", "capability": "reference images"},
+    ],
+    "gemini": [
+        {"id": "gemini-3.1-flash-image", "label": "Gemini 3.1 Flash Image", "price": None, "price_note": "по тарифу Google", "capability": "multi-reference"},
+    ],
+    "qwen": [
+        {"id": "qwen-image-2.0-pro", "label": "Qwen Image 2.0 Pro", "price": None, "price_note": "по тарифу Alibaba", "capability": "reference image"},
+    ],
+    "xai": [
+        {"id": "grok-imagine-image-quality", "label": "Grok Imagine Image Quality", "price": None, "price_note": "по тарифу xAI", "capability": "image edit"},
+    ],
+    "wavespeed": [
+        {"id": "bytedance/seedream-v5.0-pro/edit", "label": "Seedream V5.0 Pro Edit", "price": 0.045, "price_note": "от $0.045/run", "capability": "up to 10 refs"},
+        {"id": "google/nano-banana-2/edit-fast", "label": "Nano Banana 2 Edit Fast", "price": 0.045, "price_note": "от $0.045/image", "capability": "fast edit"},
+        {"id": "google/nano-banana-2/edit", "label": "Nano Banana 2 Edit", "price": 0.070, "price_note": "от $0.070/run", "capability": "edit"},
+        {"id": "google/nano-banana-pro/edit-multi", "label": "Nano Banana Pro Edit Multi", "price": 0.070, "price_note": "$0.070/image", "capability": "multi-reference"},
+        {"id": "wavespeed-ai/flux-kontext-pro", "label": "Flux Kontext Pro", "price": 0.040, "price_note": "от $0.040/run", "capability": "single-reference edit"},
+        {"id": "wavespeed-ai/flux-kontext-max", "label": "Flux Kontext Max", "price": 0.080, "price_note": "от $0.080/run", "capability": "single-reference edit"},
+    ],
+}
+
+
+def _friendly_name(model_id: str) -> str:
+    return model_id.replace("/", " · ").replace("-", " ").title()
+
+
+def wavespeed_models(api_key: str) -> list[dict[str, Any]]:
+    if not api_key:
+        return STATIC_MODELS["wavespeed"]
+    try:
+        with httpx.Client(timeout=30.0) as http:
+            r = http.get(
+                "https://api.wavespeed.ai/api/v3/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            r.raise_for_status()
+            body = r.json()
+        if body.get("code") != 200:
+            return STATIC_MODELS["wavespeed"]
+        models = []
+        for m in body.get("data", []):
+            if m.get("type") != "image-to-image":
+                continue
+            model_id = m.get("model_id") or m.get("name")
+            if not model_id:
+                continue
+            price = m.get("base_price")
+            schema = {}
+            for api in (m.get("api_schema") or {}).get("api_schemas", []):
+                if api.get("method") == "POST":
+                    schema = api
+                    break
+            props = ((schema.get("request_schema") or {}).get("properties") or {})
+            multi = any(k in props for k in ("images", "image_urls", "reference_images", "image_list"))
+            models.append({
+                "id": model_id,
+                "label": m.get("name") or _friendly_name(model_id),
+                "price": float(price) if isinstance(price, (int, float)) else None,
+                "price_note": f"от ${float(price):.4f}/run" if isinstance(price, (int, float)) else "цена по API",
+                "capability": "multi-reference" if multi else "image edit",
+                "api_path": schema.get("api_path", ""),
+                "request_properties": list(props.keys()),
+            })
+        # Show practical affordable models first, then alphabetically.
+        models.sort(key=lambda x: (x["price"] is None, x["price"] if x["price"] is not None else 999, x["label"]))
+        return models or STATIC_MODELS["wavespeed"]
+    except Exception:
+        return STATIC_MODELS["wavespeed"]
+
+
+def provider_models(settings: ProviderSettings) -> list[dict[str, Any]]:
+    if settings.provider == "wavespeed":
+        return wavespeed_models(settings.api_key)
+    return STATIC_MODELS.get(settings.provider, [])
