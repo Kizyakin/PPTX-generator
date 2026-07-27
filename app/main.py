@@ -115,8 +115,20 @@ def get_settings():
 
 
 @app.get("/api/models")
-def get_models():
+def get_models(provider: str = ""):
     settings = load_settings()
+    requested = provider.strip().lower()
+    if requested and requested in PRESETS and requested != settings.provider:
+        preset = PRESETS[requested]
+        settings = ProviderSettings(
+            provider=requested,
+            api_key="",
+            text_model=preset.get("text_model", ""),
+            image_model=preset.get("image_model", ""),
+            base_url=preset.get("base_url", ""),
+            image_endpoint=preset.get("image_endpoint", ""),
+            image_quality=settings.image_quality,
+        )
     models = provider_models(settings)
     return {"provider": settings.provider, "selected": settings.image_model, "models": models}
 

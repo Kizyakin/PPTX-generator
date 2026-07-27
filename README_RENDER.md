@@ -27,3 +27,17 @@ To use it for a brand-new Blueprint, replace `render.yaml` with this example bef
 ## Secrets
 
 Never commit `.env`, API keys, or passwords to GitHub. `APP_PASSWORD` is declared with `sync: false`, so Render asks for it during Blueprint creation.
+
+## Render UI/API fix (2026-07-27)
+
+- API provider, API key, image model, image quality and WaveSpeed price are now on the main page.
+- Frontend API calls no longer call `response.json()` blindly. Plain-text/HTML 404 responses now show HTTP status and response body instead of `Unexpected token ... is not valid JSON`.
+- Provider-side JSON parsing is guarded for WaveSpeed, Qwen, Gemini and OpenRouter.
+- `/api/models?provider=...` can show the proper provider catalogue before switching saved providers. WaveSpeed uses the live `/api/v3/models` catalogue after the WaveSpeed key is saved; without a saved key it uses fallback models/prices.
+- On Render Free, files under `data/` should be treated as ephemeral. After redeploy/restart, re-enter the API key or attach a persistent disk on a paid plan.
+
+Recommended Render settings:
+- Build command: `pip install -r requirements.txt`
+- Start command: `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- Health check: `/api/health`
+- Root directory: repository root (the folder containing `requirements.txt` and `render.yaml`)

@@ -25,6 +25,19 @@ def _openai_client(s: ProviderSettings) -> OpenAI:
     return OpenAI(**kwargs)
 
 
+def _response_json(response: httpx.Response, provider: str) -> dict:
+    try:
+        data = response.json()
+    except Exception as exc:
+        body = response.text.strip().replace("\n", " ")[:500]
+        raise RuntimeError(
+            f"{provider}: endpoint вернул не JSON (HTTP {response.status_code}): {body or '<empty response>'}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{provider}: API вернул неожиданный JSON: {str(data)[:500]}")
+    return data
+
+
 def _friendly_http_error(status: int, body: str, provider: str) -> RuntimeError:
     if status == 401:
         return RuntimeError(f"401: ключ не принят провайдером {provider}. Проверь ключ, регион и endpoint.")
@@ -46,7 +59,7 @@ def _gemini_text(s: ProviderSettings, prompt: str) -> str:
         r = http.post(url, headers={"x-goog-api-key": s.api_key, "Content-Type": "application/json"}, json=payload)
         if r.status_code >= 400:
             raise _friendly_http_error(r.status_code, r.text, "Gemini")
-        data = r.json()
+        data = _response_json(r, "Gemini")
     try:
         return data["candidates"][0]["content"]["parts"][0]["text"].strip()
     except Exception as exc:
@@ -122,7 +135,7 @@ def _qwen_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, outpu
         r = http.post(s.image_endpoint, headers=headers, json=payload)
         if r.status_code >= 400:
             raise _friendly_http_error(r.status_code, r.text, "Qwen")
-        data = r.json()
+        data = _response_json(r, "Qwen")
         try:
             image_url = data["output"]["choices"][0]["message"]["content"][0]["image"]
         except Exception as exc:
@@ -151,7 +164,7 @@ def _openrouter_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str,
         r = http.post(endpoint, headers=headers, json=payload)
         if r.status_code >= 400:
             raise _friendly_http_error(r.status_code, r.text, "OpenRouter")
-        data = r.json()
+        data = _response_json(r, "OpenRouter")
     items = data.get("data") or []
     if not items or not items[0].get("b64_json"):
         raise RuntimeError(f"OpenRouter не вернул изображение: {str(data)[:800]}")
@@ -175,7 +188,7 @@ def _gemini_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, out
         r = http.post(endpoint, headers={"x-goog-api-key": s.api_key, "Content-Type": "application/json"}, json=payload)
         if r.status_code >= 400:
             raise _friendly_http_error(r.status_code, r.text, "Gemini")
-        data = r.json()
+        data = _response_json(r, "Gemini")
     # Interactions API can expose output image directly or inside model_output steps.
     b64 = None
     if isinstance(data.get("output_image"), dict):
@@ -236,7 +249,7 @@ def _wavespeed_upload(http: httpx.Client, s: ProviderSettings, path: Path) -> st
         )
     if r.status_code >= 400:
         raise _friendly_http_error(r.status_code, r.text, "WaveSpeed")
-    body = r.json()
+    body = _response_json(r, "WaveSpeed upload")
     try:
         data = body.get("data") or {}
         url = data.get("download_url") or data.get("url")
@@ -251,7 +264,7 @@ def _wavespeed_model_info(http: httpx.Client, s: ProviderSettings) -> dict:
     r = http.get("https://api.wavespeed.ai/api/v3/models", headers={"Authorization": f"Bearer {s.api_key}"})
     if r.status_code >= 400:
         raise _friendly_http_error(r.status_code, r.text, "WaveSpeed")
-    body = r.json()
+    body = _response_json(r, "WaveSpeed models")
     for m in body.get("data", []):
         if (m.get("model_id") or m.get("name")) == s.image_model:
             return m
@@ -305,7 +318,7 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
         r = http.post(submit_url, headers=headers, json=payload)
         if r.status_code >= 400:
             raise _friendly_http_error(r.status_code, r.text, "WaveSpeed")
-        body = r.json()
+        body = _response_json(r, "WaveSpeed submit")
         if body.get("code") not in (None, 200):
             raise RuntimeError(body.get("message", "WaveSpeed task submission failed"))
         task = body.get("data", body)
@@ -316,7 +329,7 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
             rr = http.get(result_url, headers={"Authorization": f"Bearer {s.api_key}"})
             if rr.status_code >= 400:
                 raise _friendly_http_error(rr.status_code, rr.text, "WaveSpeed")
-            rb = rr.json(); data = rb.get("data", rb); status = data.get("status")
+            rb = _response_json(rr, "WaveSpeed result"); data = rb.get("data", rb); status = data.get("status")
             if status == "completed":
                 outputs = data.get("outputs") or []
                 if not outputs:
@@ -376,7 +389,7 @@ def test_provider(settings: ProviderSettings) -> dict:
                 r = http.get("https://api.wavespeed.ai/api/v3/models", headers={"Authorization": f"Bearer {settings.api_key}"})
                 if r.status_code >= 400:
                     raise _friendly_http_error(r.status_code, r.text, "WaveSpeed")
-                body = r.json()
+                body = _response_json(r, "WaveSpeed models")
                 if body.get("code") != 200:
                     raise RuntimeError(body.get("message", "WaveSpeed connection failed"))
             return {"ok": True, "message": f"WaveSpeed подключён · доступно моделей: {len(body.get('data', []))}"}
