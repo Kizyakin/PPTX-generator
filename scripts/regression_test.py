@@ -49,8 +49,13 @@ def _png_bytes(color=(30, 60, 90), size=(500, 300)) -> bytes:
     return bio.getvalue()
 
 
+_EDIT_COUNTER = 0
+
 def _fake_edit(inputs: list[Path], prompt: str, output: Path) -> Path:
-    Image.new("RGB", (1920, 1080), (80, 90, 100)).save(output, "PNG")
+    global _EDIT_COUNTER
+    _EDIT_COUNTER += 1
+    marker = _EDIT_COUNTER % 255
+    Image.new("RGB", (1920, 1080), (80, 90, marker)).save(output, "PNG")
     return output
 
 
@@ -145,7 +150,38 @@ def main_test() -> None:
     assert r.status_code == 200, r.text
     result = r.json()
     assert result["kind"] == "zip" and len(result["variants"]) == 3
-    zip_path = main.DATA_DIR / brand["job_id"] / Path(result["download_url"]).name
+    assert len(result.get("slides", [])) == 9
+    assert client.get(result["slides"][0]["image_url"].split('?')[0]).status_code == 200
+    regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": brand["job_id"], "palette": brand["palette"], "comment": "", "slide_id": "divider", "variant": "light"},
+    )
+    assert regen.status_code == 200, regen.text
+    regenerated_brand = regen.json()
+    assert any(s["id"] == "divider" and s["variant"] == "light" for s in regenerated_brand.get("slides", []))
+    assert client.get(regenerated_brand["download_url"]).status_code == 200
+
+    # Opening regeneration must refresh Opening + Divider + Closing for the same Brand variant,
+    # while leaving the other variants untouched. Preview URLs must change even within one second.
+    before_brand_urls = {(s["id"], s["variant"]): s["image_url"] for s in regenerated_brand["slides"]}
+    opening_regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": brand["job_id"], "palette": brand["palette"], "comment": "", "slide_id": "opening", "variant": "light"},
+    )
+    assert opening_regen.status_code == 200, opening_regen.text
+    after_brand = opening_regen.json()
+    after_brand_urls = {(s["id"], s["variant"]): s["image_url"] for s in after_brand["slides"]}
+    for sid in ("opening", "divider", "closing"):
+        assert after_brand_urls[(sid, "light")] != before_brand_urls[(sid, "light")], sid
+    for variant_name in ("dark", "glassmorphism"):
+        for sid in ("opening", "divider", "closing"):
+            assert after_brand_urls[(sid, variant_name)] == before_brand_urls[(sid, variant_name)]
+    invalid_regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": brand["job_id"], "palette": brand["palette"], "comment": "", "slide_id": "content_a", "variant": "light"},
+    )
+    assert invalid_regen.status_code == 400, invalid_regen.text
+    zip_path = main.DATA_DIR / brand["job_id"] / Path(regenerated_brand["download_url"]).name
     with zipfile.ZipFile(zip_path) as archive:
         names = archive.namelist()
         assert len(names) == 3
@@ -168,7 +204,33 @@ def main_test() -> None:
         json={"job_id": production["job_id"], "palette": production["palette"], "comment": "", "variants": []},
     )
     assert r.status_code == 200, r.text
-    pptx_path = main.DATA_DIR / production["job_id"] / Path(r.json()["download_url"]).name
+    prod_result = r.json()
+    assert len(prod_result.get("slides", [])) == 5
+    regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": production["job_id"], "palette": production["palette"], "comment": "", "slide_id": "content_a", "variant": ""},
+    )
+    assert regen.status_code == 200, regen.text
+    regenerated_prod = regen.json()
+    assert client.get(regenerated_prod["download_url"]).status_code == 200
+
+    # Production Opening is the style master: regenerating it must refresh every dependent slide.
+    before_prod_urls = {s["id"]: s["image_url"] for s in regenerated_prod["slides"]}
+    opening_regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": production["job_id"], "palette": production["palette"], "comment": "", "slide_id": "opening", "variant": ""},
+    )
+    assert opening_regen.status_code == 200, opening_regen.text
+    after_prod = opening_regen.json()
+    after_prod_urls = {s["id"]: s["image_url"] for s in after_prod["slides"]}
+    for sid in ("opening", "content_a", "content_b", "divider", "closing"):
+        assert after_prod_urls[sid] != before_prod_urls[sid], sid
+    invalid_regen = client.post(
+        "/api/regenerate-slide",
+        json={"job_id": production["job_id"], "palette": production["palette"], "comment": "", "slide_id": "wrong_slide", "variant": ""},
+    )
+    assert invalid_regen.status_code == 400, invalid_regen.text
+    pptx_path = main.DATA_DIR / production["job_id"] / Path(regenerated_prod["download_url"]).name
     prs = Presentation(pptx_path)
     assert len(prs.slides) == 6
     assert round(prs.slide_width / prs.slide_height, 3) == round(13.333333 / 7.5, 3)
@@ -178,6 +240,9 @@ def main_test() -> None:
     assert ".hidden{display:none!important}" in html
     assert "grid-template-columns:repeat(6,minmax(0,1fr))" in html
     assert "$('#variantsWrap').classList.toggle('hidden',prod)" in html
+    assert 'Regenerate slide' in html
+    assert 'Preview всех слайдов' in html
+    assert 'function openPreview' in html
 
     # Server-side validation must not rely on the browser.
     r = client.post(
@@ -191,6 +256,10 @@ def main_test() -> None:
         json={"job_id": brand["job_id"], "palette": ["BAD"] * 6, "variants": ["light"]},
     )
     assert r.status_code == 400
+
+    # Asset/download routes must not escape DATA_DIR via crafted job ids or filenames.
+    assert client.get("/api/asset/../outside/secret.png").status_code in {404, 405}
+    assert client.get("/api/download/../outside/secret.pptx").status_code in {404, 405}
 
     print("OK — regression smoke test passed for Brand Template + Production Brief.")
 

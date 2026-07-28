@@ -45,7 +45,7 @@ from .provider_settings import (
     temporary_custom_preset,
 )
 
-APP_VERSION = "0.5.1-render"
+APP_VERSION = "0.6.0-render"
 app = FastAPI(title="Milestone Template Generator", version=APP_VERSION)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -309,67 +309,198 @@ class GenerateRequest(BaseModel):
     variants: list[str] = Field(default_factory=lambda: ["light"])
 
 
+class RegenerateSlideRequest(BaseModel):
+    job_id: str
+    palette: list[str] = Field(min_length=6, max_length=6)
+    comment: str = ""
+    slide_id: str
+    variant: str = ""
+
+
+def _normalize_palette(values: list[str]) -> list[str]:
+    palette = [c.strip().upper() if c.strip().startswith("#") else "#" + c.strip().upper() for c in values]
+    if any(not re.fullmatch(r"#[0-9A-F]{6}", c) for c in palette):
+        raise HTTPException(400, "Палитра должна содержать 6 корректных HEX-цветов вида #RRGGBB")
+    return palette
+
+
+def _brand_asset_paths(job: Path, variant: str) -> dict[str, Path]:
+    return {
+        "opening": job / f"opening_{variant}.png",
+        "divider": job / f"divider_{variant}.png",
+        "closing": job / f"closing_{variant}.png",
+        "pptx": job / f"{safe_name('TEMP')}.pptx",  # overwritten below
+    }
+
+
+def _brand_output_path(job: Path, brand_name: str, variant: str) -> Path:
+    return job / f"{safe_name(brand_name)}_template_{variant}.pptx"
+
+
+def _production_asset_paths(job: Path) -> dict[str, Path]:
+    return {
+        "opening": job / "production_opening.png",
+        "content_a": job / "production_content_a.png",
+        "content_b": job / "production_content_b.png",
+        "divider": job / "production_divider.png",
+        "closing": job / "production_closing.png",
+    }
+
+
+def _production_output_path(job: Path, brand_name: str) -> Path:
+    return job / f"{safe_name(brand_name)}_production_brief.pptx"
+
+
+def _rebuild_brand_variant_pptx(job: Path, state: dict, palette: list[str], variant: str) -> Path:
+    assets = _brand_asset_paths(job, variant)
+    output = _brand_output_path(job, state['brand_name'], variant)
+    build_pptx(TEMPLATE_PATH, output, palette, Path(state["logo"]), assets["opening"], assets["divider"], assets["closing"])
+    return output
+
+
+def _rebuild_production_pptx(job: Path, state: dict, palette: list[str]) -> Path:
+    assets = _production_asset_paths(job)
+    output = _production_output_path(job, state['brand_name'])
+    build_production_brief_pptx(
+        output=output,
+        palette=palette,
+        brand_logo=Path(state["logo"]),
+        milestone_dark=MILESTONE_DARK,
+        opening=assets["opening"],
+        content_a=assets["content_a"],
+        content_b=assets["content_b"],
+        divider=assets["divider"],
+        closing=assets["closing"],
+    )
+    return output
+
+
+def _result_payload_brand(job: Path, state: dict, variants: list[str]) -> dict:
+    outputs = [_brand_output_path(job, state['brand_name'], v) for v in variants]
+    if len(outputs) == 1:
+        download_url = f"/api/download/{job.name}/{outputs[0].name}"
+        kind = "pptx"
+    else:
+        zpath = job / f"{safe_name(state['brand_name'])}_templates_{'_'.join(variants)}.zip"
+        with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in outputs:
+                z.write(p, p.name)
+        download_url = f"/api/download/{job.name}/{zpath.name}"
+        kind = "zip"
+    slides = []
+    labels = {"opening": "Opening", "divider": "Divider", "closing": "Closing"}
+    for v in variants:
+        assets = _brand_asset_paths(job, v)
+        for sid in ("opening", "divider", "closing"):
+            path = assets[sid]
+            if path.exists():
+                slides.append({
+                    "id": sid,
+                    "variant": v,
+                    "label": f"{labels[sid]} · {v.title()}",
+                    "image_url": f"/api/asset/{job.name}/{path.name}?t={path.stat().st_mtime_ns}",
+                    "hint": "Перегенерация opening обновит также divider и closing той же версии." if sid == "opening" else "",
+                })
+    return {"download_url": download_url, "kind": kind, "variants": variants, "slides": slides}
+
+
+def _result_payload_production(job: Path, state: dict) -> dict:
+    output = _production_output_path(job, state['brand_name'])
+    labels = {
+        "opening": "Opening",
+        "content_a": "Content A",
+        "content_b": "Content B",
+        "divider": "Divider",
+        "closing": "Closing",
+    }
+    hints = {
+        "opening": "Перегенерация opening обновит также оба content, divider и closing для сохранения единого стиля.",
+        "content_a": "",
+        "content_b": "",
+        "divider": "",
+        "closing": "",
+    }
+    slides = []
+    for sid, path in _production_asset_paths(job).items():
+        if path.exists():
+            slides.append({
+                "id": sid,
+                "variant": "",
+                "label": labels[sid],
+                "image_url": f"/api/asset/{job.name}/{path.name}?t={path.stat().st_mtime_ns}",
+                "hint": hints[sid],
+            })
+    return {"download_url": f"/api/download/{job.name}/{output.name}", "kind": "pptx", "variants": ["production_brief"], "slides": slides}
+
+
+def _save_generation_manifest(job: Path, payload: dict) -> None:
+    (job / 'generation_manifest.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2), 'utf-8')
+
+
+def _load_state(job_id: str) -> tuple[Path, dict]:
+    job = DATA_DIR / job_id
+    state_path = job / 'state.json'
+    if not state_path.exists():
+        raise HTTPException(404, "Сессия не найдена. На Free Render она могла исчезнуть после перезапуска — запусти анализ бренда ещё раз.")
+    return job, json.loads(state_path.read_text('utf-8'))
+
+
+def _assert_mode_slide(state: dict, slide_id: str, variant: str) -> tuple[str, str]:
+    mode = state.get('mode')
+    slide_id = slide_id.strip().lower()
+    variant = variant.strip().lower()
+    if mode == 'production_brief':
+        if slide_id not in {'opening','content_a','content_b','divider','closing'}:
+            raise HTTPException(400, 'Для Production Brief можно перегенерировать только opening, content_a, content_b, divider или closing')
+        return mode, ''
+    if slide_id not in {'opening','divider','closing'}:
+        raise HTTPException(400, 'Для Brand Template можно перегенерировать только opening, divider или closing')
+    if variant not in ALLOWED_VARIANTS:
+        raise HTTPException(400, 'Укажи корректную версию: light, dark или glassmorphism')
+    return mode, variant
+
+
 def _generate_variant(job: Path, state: dict, palette: list[str], comment: str, variant: str) -> Path:
-    opening = job / f"opening_{variant}.png"
-    divider = job / f"divider_{variant}.png"
-    closing = job / f"closing_{variant}.png"
+    assets = _brand_asset_paths(job, variant)
     products = [Path(p) for p in state["products"]]
 
     image_edit_with_retry(
         products,
         build_opening_prompt(state["brand_name"], state["website"], palette, state["brand_notes"], comment, variant),
-        opening,
+        assets["opening"],
     )
     image_edit_with_retry(
-        [opening],
+        [assets["opening"]],
         build_divider_prompt(state["brand_name"], palette, state["brand_notes"], comment, variant),
-        divider,
+        assets["divider"],
     )
 
     include_products = closing_uses_products(comment)
-    closing_inputs = [opening] + (products if include_products else [])
+    closing_inputs = [assets["opening"]] + (products if include_products else [])
     image_edit_with_retry(
         closing_inputs,
         build_closing_prompt(state["brand_name"], palette, state["brand_notes"], comment, include_products, variant),
-        closing,
+        assets["closing"],
     )
 
-    output = job / f"{safe_name(state['brand_name'])}_template_{variant}.pptx"
-    build_pptx(TEMPLATE_PATH, output, palette, Path(state["logo"]), opening, divider, closing)
-    return output
+    return _rebuild_brand_variant_pptx(job, state, palette, variant)
 
 
 def _generate_production_brief(job: Path, state: dict, palette: list[str]) -> Path:
-    opening = job / "production_opening.png"
-    content_a = job / "production_content_a.png"
-    content_b = job / "production_content_b.png"
-    divider = job / "production_divider.png"
-    closing = job / "production_closing.png"
+    assets = _production_asset_paths(job)
     logo = Path(state["logo"])
 
     image_edit_with_retry(
         [logo],
         build_production_opening_prompt(state["brand_name"], state["website"], palette, state["brand_notes"]),
-        opening,
+        assets["opening"],
     )
-    image_edit_with_retry([opening], build_production_content_prompt(state["brand_name"], palette, state["brand_notes"], 1), content_a)
-    image_edit_with_retry([opening], build_production_content_prompt(state["brand_name"], palette, state["brand_notes"], 2), content_b)
-    image_edit_with_retry([opening], build_production_divider_prompt(state["brand_name"], palette, state["brand_notes"]), divider)
-    image_edit_with_retry([opening], build_production_closing_prompt(state["brand_name"], palette, state["brand_notes"]), closing)
+    image_edit_with_retry([assets["opening"]], build_production_content_prompt(state["brand_name"], palette, state["brand_notes"], 1), assets["content_a"])
+    image_edit_with_retry([assets["opening"]], build_production_content_prompt(state["brand_name"], palette, state["brand_notes"], 2), assets["content_b"])
+    image_edit_with_retry([assets["opening"]], build_production_divider_prompt(state["brand_name"], palette, state["brand_notes"]), assets["divider"])
+    image_edit_with_retry([assets["opening"]], build_production_closing_prompt(state["brand_name"], palette, state["brand_notes"]), assets["closing"])
 
-    output = job / f"{safe_name(state['brand_name'])}_production_brief.pptx"
-    build_production_brief_pptx(
-        output=output,
-        palette=palette,
-        brand_logo=logo,
-        milestone_dark=MILESTONE_DARK,
-        opening=opening,
-        content_a=content_a,
-        content_b=content_b,
-        divider=divider,
-        closing=closing,
-    )
-    return output
+    return _rebuild_production_pptx(job, state, palette)
 
 
 @app.post("/api/generate")
@@ -377,19 +508,15 @@ def generate(req: GenerateRequest):
     if not GENERATION_LOCK.acquire(blocking=False):
         raise HTTPException(409, "Уже идёт другая генерация. Дождись её завершения.")
     try:
-        job = DATA_DIR / req.job_id
-        state_path = job / "state.json"
-        if not state_path.exists():
-            raise HTTPException(404, "Сессия не найдена. На Free Render она могла исчезнуть после перезапуска — запусти анализ бренда ещё раз.")
-        state = json.loads(state_path.read_text("utf-8"))
-        palette = [c.strip().upper() if c.strip().startswith("#") else "#" + c.strip().upper() for c in req.palette]
-        if any(not re.fullmatch(r"#[0-9A-F]{6}", c) for c in palette):
-            raise HTTPException(400, "Палитра должна содержать 6 корректных HEX-цветов вида #RRGGBB")
+        job, state = _load_state(req.job_id)
+        palette = _normalize_palette(req.palette)
         comment = req.comment or state.get("comment", "")
         if state.get("mode") == "production_brief":
             try:
-                output = _generate_production_brief(job, state, palette)
-                return {"download_url": f"/api/download/{req.job_id}/{output.name}", "kind": "pptx", "variants": ["production_brief"]}
+                _generate_production_brief(job, state, palette)
+                payload = _result_payload_production(job, state)
+                _save_generation_manifest(job, payload)
+                return payload
             except HTTPException:
                 raise
             except Exception as exc:
@@ -404,15 +531,11 @@ def generate(req: GenerateRequest):
             raise HTTPException(400, "Выбери хотя бы одну версию: Light, Dark или Glassmorphism")
 
         try:
-            outputs = [_generate_variant(job, state, palette, comment, variant) for variant in variants]
-            if len(outputs) == 1:
-                output = outputs[0]
-                return {"download_url": f"/api/download/{req.job_id}/{output.name}", "kind": "pptx", "variants": variants}
-            zpath = job / f"{safe_name(state['brand_name'])}_templates_{'_'.join(variants)}.zip"
-            with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
-                for p in outputs:
-                    z.write(p, p.name)
-            return {"download_url": f"/api/download/{req.job_id}/{zpath.name}", "kind": "zip", "variants": variants}
+            for variant in variants:
+                _generate_variant(job, state, palette, comment, variant)
+            payload = _result_payload_brand(job, state, variants)
+            _save_generation_manifest(job, payload)
+            return payload
         except HTTPException:
             raise
         except Exception as exc:
@@ -421,10 +544,94 @@ def generate(req: GenerateRequest):
         GENERATION_LOCK.release()
 
 
+
+
+@app.post("/api/regenerate-slide")
+def regenerate_slide(req: RegenerateSlideRequest):
+    if not GENERATION_LOCK.acquire(blocking=False):
+        raise HTTPException(409, "Уже идёт другая генерация. Дождись её завершения.")
+    try:
+        job, state = _load_state(req.job_id)
+        palette = _normalize_palette(req.palette)
+        comment = req.comment or state.get("comment", "")
+        mode, variant = _assert_mode_slide(state, req.slide_id, req.variant)
+
+        try:
+            if mode == 'production_brief':
+                assets = _production_asset_paths(job)
+                opening = assets['opening']
+                logo = Path(state['logo'])
+                if req.slide_id == 'opening':
+                    image_edit_with_retry([logo], build_production_opening_prompt(state['brand_name'], state['website'], palette, state['brand_notes']), opening)
+                    image_edit_with_retry([opening], build_production_content_prompt(state['brand_name'], palette, state['brand_notes'], 1), assets['content_a'])
+                    image_edit_with_retry([opening], build_production_content_prompt(state['brand_name'], palette, state['brand_notes'], 2), assets['content_b'])
+                    image_edit_with_retry([opening], build_production_divider_prompt(state['brand_name'], palette, state['brand_notes']), assets['divider'])
+                    image_edit_with_retry([opening], build_production_closing_prompt(state['brand_name'], palette, state['brand_notes']), assets['closing'])
+                elif req.slide_id == 'content_a':
+                    image_edit_with_retry([opening], build_production_content_prompt(state['brand_name'], palette, state['brand_notes'], 1), assets['content_a'])
+                elif req.slide_id == 'content_b':
+                    image_edit_with_retry([opening], build_production_content_prompt(state['brand_name'], palette, state['brand_notes'], 2), assets['content_b'])
+                elif req.slide_id == 'divider':
+                    image_edit_with_retry([opening], build_production_divider_prompt(state['brand_name'], palette, state['brand_notes']), assets['divider'])
+                elif req.slide_id == 'closing':
+                    image_edit_with_retry([opening], build_production_closing_prompt(state['brand_name'], palette, state['brand_notes']), assets['closing'])
+                _rebuild_production_pptx(job, state, palette)
+                payload = _result_payload_production(job, state)
+                _save_generation_manifest(job, payload)
+                return payload
+
+            assets = _brand_asset_paths(job, variant)
+            products = [Path(p) for p in state['products']]
+            include_products = closing_uses_products(comment)
+            if req.slide_id == 'opening':
+                image_edit_with_retry(products, build_opening_prompt(state['brand_name'], state['website'], palette, state['brand_notes'], comment, variant), assets['opening'])
+                image_edit_with_retry([assets['opening']], build_divider_prompt(state['brand_name'], palette, state['brand_notes'], comment, variant), assets['divider'])
+                closing_inputs = [assets['opening']] + (products if include_products else [])
+                image_edit_with_retry(closing_inputs, build_closing_prompt(state['brand_name'], palette, state['brand_notes'], comment, include_products, variant), assets['closing'])
+            elif req.slide_id == 'divider':
+                image_edit_with_retry([assets['opening']], build_divider_prompt(state['brand_name'], palette, state['brand_notes'], comment, variant), assets['divider'])
+            elif req.slide_id == 'closing':
+                closing_inputs = [assets['opening']] + (products if include_products else [])
+                image_edit_with_retry(closing_inputs, build_closing_prompt(state['brand_name'], palette, state['brand_notes'], comment, include_products, variant), assets['closing'])
+            _rebuild_brand_variant_pptx(job, state, palette, variant)
+
+            manifest_path = job / 'generation_manifest.json'
+            if manifest_path.exists():
+                manifest = json.loads(manifest_path.read_text('utf-8'))
+                variants = manifest.get('variants') or [variant]
+                variants = [v for v in variants if v in ALLOWED_VARIANTS]
+                if variant not in variants:
+                    variants.append(variant)
+            else:
+                variants = [variant]
+            payload = _result_payload_brand(job, state, variants)
+            _save_generation_manifest(job, payload)
+            return payload
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(500, f"Перегенерация слайда не завершена: {exc}") from exc
+    finally:
+        GENERATION_LOCK.release()
+
+
+def _safe_job_file(job_id: str, filename: str) -> Path:
+    root = DATA_DIR.resolve()
+    job = (root / job_id).resolve()
+    path = (job / filename).resolve()
+    if job.parent != root or path.parent != job or not path.is_file():
+        raise HTTPException(404, 'Файл не найден')
+    return path
+
+
+@app.get('/api/asset/{job_id}/{filename}')
+def asset(job_id: str, filename: str):
+    path = _safe_job_file(job_id, filename)
+    media = 'image/png' if path.suffix.lower() == '.png' else 'application/octet-stream'
+    return FileResponse(path, media_type=media, headers={'Cache-Control': 'no-cache'})
+
+
 @app.get("/api/download/{job_id}/{filename}")
 def download(job_id: str, filename: str):
-    job = (DATA_DIR / job_id).resolve()
-    path = (job / filename).resolve()
-    if job not in path.parents or not path.exists():
-        raise HTTPException(404, "Файл не найден")
-    return FileResponse(path, filename=path.name, media_type="application/octet-stream")
+    path = _safe_job_file(job_id, filename)
+    return FileResponse(path, filename=path.name, media_type="application/octet-stream", headers={'Cache-Control': 'no-cache'})
