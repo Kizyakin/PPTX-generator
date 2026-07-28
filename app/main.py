@@ -231,7 +231,10 @@ def test_settings(req: ProviderSettingsRequest):
         image_endpoint=req.image_endpoint.strip(),
         image_quality=req.image_quality.strip() or "medium",
     )
-    if not settings.text_model:
+    # Media-only providers still need a real connectivity test. In the previous
+    # build Renderful/WaveSpeed returned success here without making any API call
+    # simply because text_model is blank.
+    if not settings.text_model and settings.provider not in {"wavespeed", "renderful"}:
         return {"ok": True, "message": "Image-only preset: text model не задан, проверка text API пропущена."}
     try:
         return test_provider(settings)

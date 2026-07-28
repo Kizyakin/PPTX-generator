@@ -123,7 +123,10 @@ def suggest_provider_from_key(key: str) -> str | None:
         return None
     if k.startswith("wsk_"):
         return "wavespeed"
-    if k.startswith("rf_"):
+    # Renderful docs currently show rf_ keys, but some accounts expose secret
+    # credentials beginning with sc. Accept both without forcing generic sc keys
+    # from other providers when the user explicitly selected another preset.
+    if k.startswith("rf_") or k.startswith("sc_") or k.startswith("sc-") or (k.startswith("sc") and len(k) >= 20):
         return "renderful"
     if k.startswith("sk-or-"):
         return "openrouter"

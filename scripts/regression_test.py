@@ -261,6 +261,16 @@ def main_test() -> None:
     assert client.get("/api/asset/../outside/secret.png").status_code in {404, 405}
     assert client.get("/api/download/../outside/secret.pptx").status_code in {404, 405}
 
+
+    # Renderful provider hardening: both supported credential prefixes should
+    # detect as Renderful, and stale/custom saved base URLs must not affect transport.
+    from app.provider_settings import suggest_provider_from_key, ProviderSettings
+    from app.ai import _renderful_api_root
+    assert suggest_provider_from_key("rf_test_12345678901234567890") == "renderful"
+    assert suggest_provider_from_key("sc_test_12345678901234567890") == "renderful"
+    stale_renderful = ProviderSettings(provider="renderful", api_key="sc_test_12345678901234567890", base_url="https://example.invalid/api/v1/generations")
+    assert _renderful_api_root(stale_renderful) == "https://api.renderful.ai/api/v1"
+
     print("OK — regression smoke test passed for Brand Template + Production Brief.")
 
 
