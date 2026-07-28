@@ -41,3 +41,8 @@ Recommended Render settings:
 - Start command: `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`
 - Health check: `/api/health`
 - Root directory: repository root (the folder containing `requirements.txt` and `render.yaml`)
+
+
+## Renderful API
+
+В `API настройки` доступен пресет **Renderful · 500+ models**. Ключи `rf_...` распознаются автоматически. После сохранения ключа приложение загружает актуальный каталог `image-to-image` моделей и цены из Renderful API. Генерация использует официальный async flow: upload → `/api/v1/generations` → polling результата.

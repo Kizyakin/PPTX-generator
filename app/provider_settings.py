@@ -12,7 +12,7 @@ SETTINGS_PATH = DATA_ROOT / "provider_settings.json"
 
 @dataclass
 class ProviderSettings:
-    provider: str = "openai"  # openai | openrouter | qwen | gemini | xai | wavespeed | custom
+    provider: str = "openai"  # openai | openrouter | qwen | gemini | xai | wavespeed | renderful | custom
     api_key: str = ""
     text_model: str = "gpt-5.6"
     image_model: str = "gpt-image-2"
@@ -81,6 +81,14 @@ PRESETS = {
         "image_endpoint": "",
         "adapter": "wavespeed",
     },
+    "renderful": {
+        "label": "Renderful · 500+ models",
+        "text_model": "",
+        "image_model": "seedream-4.5-edit-sequential",
+        "base_url": "https://api.renderful.ai/api/v1",
+        "image_endpoint": "https://api.renderful.ai/api/v1/generations",
+        "adapter": "renderful",
+    },
     "custom": {
         "label": "Custom · OpenAI-compatible",
         "text_model": "",
@@ -115,6 +123,8 @@ def suggest_provider_from_key(key: str) -> str | None:
         return None
     if k.startswith("wsk_"):
         return "wavespeed"
+    if k.startswith("rf_"):
+        return "renderful"
     if k.startswith("sk-or-"):
         return "openrouter"
     if k.startswith("AIza"):

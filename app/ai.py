@@ -346,6 +346,82 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
             time.sleep(interval); interval = min(8.0, interval + 1.0)
     raise TimeoutError("WaveSpeed: generation timeout")
 
+
+def _renderful_upload(http: httpx.Client, s: ProviderSettings, path: Path) -> str:
+    with path.open("rb") as f:
+        r = http.post(
+            f"{s.base_url.rstrip('/')}/uploads",
+            headers={"Authorization": f"Bearer {s.api_key}"},
+            files={"file": (path.name, f, mimetypes.guess_type(path.name)[0] or "application/octet-stream")},
+        )
+    if r.status_code >= 400:
+        raise _friendly_http_error(r.status_code, r.text, "Renderful upload")
+    body = _response_json(r, "Renderful upload")
+    url = body.get("url") or (body.get("data") or {}).get("url")
+    if not url:
+        raise RuntimeError(f"Renderful upload вернул неожиданный ответ: {str(body)[:600]}")
+    return str(url)
+
+
+def _renderful_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, output: Path) -> Path:
+    base = s.base_url.rstrip('/') or "https://api.renderful.ai/api/v1"
+    headers = {"Authorization": f"Bearer {s.api_key}", "Content-Type": "application/json"}
+    with httpx.Client(timeout=120.0) as http:
+        uploaded = [_renderful_upload(http, s, p) for p in inputs]
+        payload = {
+            "type": "image-to-image",
+            "model": s.image_model,
+            "prompt": prompt,
+            # Renderful multi-reference image models expose `images`; the default
+            # Seedream edit preset supports up to 10 references.
+            "images": uploaded,
+        }
+        r = http.post(f"{base}/generations", headers=headers, json=payload)
+        if r.status_code >= 400:
+            # A few single-reference models use image_url instead of images. If exactly one
+            # reference was supplied, retry only the rejected validation request with that
+            # documented field. A 4xx validation error does not represent a queued generation.
+            if len(uploaded) == 1 and r.status_code in {400, 422}:
+                alt = {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image_url": uploaded[0]}
+                r = http.post(f"{base}/generations", headers=headers, json=alt)
+            if r.status_code >= 400:
+                raise _friendly_http_error(r.status_code, r.text, "Renderful")
+        task = _response_json(r, "Renderful submit")
+        task_data = task.get("data") if isinstance(task.get("data"), dict) else task
+        task_id = task_data.get("id") or task_data.get("generation_id") or task.get("id")
+        if not task_id:
+            raise RuntimeError(f"Renderful submit вернул неожиданный ответ: {str(task)[:700]}")
+
+        interval = 3.0
+        deadline = time.time() + 360
+        while time.time() < deadline:
+            rr = http.get(f"{base}/generations/{task_id}", headers={"Authorization": f"Bearer {s.api_key}"})
+            if rr.status_code >= 400:
+                raise _friendly_http_error(rr.status_code, rr.text, "Renderful")
+            result = _response_json(rr, "Renderful result")
+            data = result.get("data") if isinstance(result.get("data"), dict) else result
+            status = str(data.get("status") or "").lower()
+            if status == "completed":
+                outputs = data.get("outputs") or data.get("output") or data.get("results") or []
+                if isinstance(outputs, str):
+                    outputs = [outputs]
+                if isinstance(outputs, dict):
+                    outputs = outputs.get("urls") or outputs.get("images") or [outputs.get("url")]
+                url = next((x.get("url") if isinstance(x, dict) else x for x in outputs if x), None)
+                if not url:
+                    raise RuntimeError("Renderful completed без output URL")
+                img = http.get(str(url), timeout=120.0)
+                if img.status_code >= 400:
+                    raise _friendly_http_error(img.status_code, img.text, "Renderful output")
+                output.write_bytes(img.content)
+                return output
+            if status in {"failed", "cancelled", "canceled"}:
+                raise RuntimeError(data.get("error") or data.get("message") or f"Renderful task ended with {status}")
+            time.sleep(interval)
+            interval = min(8.0, interval + 1.0)
+    raise TimeoutError("Renderful: generation timeout")
+
+
 def _image_edit(inputs: list[Path], prompt: str, output: Path) -> Path:
     s = _settings()
     if s.provider == "qwen":
@@ -356,13 +432,15 @@ def _image_edit(inputs: list[Path], prompt: str, output: Path) -> Path:
         return _gemini_image_edit(s, inputs, prompt, output)
     if s.provider == "wavespeed":
         return _wavespeed_image_edit(s, inputs, prompt, output)
+    if s.provider == "renderful":
+        return _renderful_image_edit(s, inputs, prompt, output)
     return _openai_compatible_image_edit(s, inputs, prompt, output)
 
 
 def image_edit_with_retry(inputs: list[Path], prompt: str, output: Path, attempts: int = 2) -> Path:
     # WaveSpeed task submission is asynchronous. Retrying the whole POST after an ambiguous
     # connection failure can create a second billable prediction, so never blindly replay it.
-    if _settings().provider == "wavespeed":
+    if _settings().provider in {"wavespeed", "renderful"}:
         attempts = 1
     last: Exception | None = None
     for attempt in range(attempts):
@@ -393,6 +471,20 @@ def test_provider(settings: ProviderSettings) -> dict:
                 if body.get("code") != 200:
                     raise RuntimeError(body.get("message", "WaveSpeed connection failed"))
             return {"ok": True, "message": f"WaveSpeed подключён · доступно моделей: {len(body.get('data', []))}"}
+        if settings.provider == "renderful":
+            with httpx.Client(timeout=30.0) as http:
+                r = http.get(
+                    "https://api.renderful.ai/api/v1/models",
+                    params={"type": "image-to-image"},
+                    headers={"Authorization": f"Bearer {settings.api_key}"},
+                )
+                if r.status_code >= 400:
+                    raise _friendly_http_error(r.status_code, r.text, "Renderful")
+                body = _response_json(r, "Renderful models")
+            raw = body.get("data") or body.get("models") or []
+            if isinstance(raw, dict):
+                raw = raw.get("models") or raw.get("items") or raw.get("data") or []
+            return {"ok": True, "message": f"Renderful подключён · image-to-image моделей: {len(raw) if isinstance(raw, list) else 'доступны'}"}
         if settings.provider == "gemini":
             text = _gemini_text(settings, "Reply with exactly: OK")
         else:
