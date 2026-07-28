@@ -35,3 +35,13 @@
 - FastAPI health/detect routes — OK.
 
 Реальные сетевые вызовы провайдеров не выполнялись: для них нужны пользовательские API keys, billing и региональные доступы.
+
+## 0.6.0 — Production Brief mode
+- Added start-mode selector: Brand Template / Production Brief.
+- Production Brief inputs are limited to brand name, official website and logo.
+- Production Brief output: 1 visible master/design-system slide + Opening + 2 Content layouts + Divider + Closing.
+- Production Brief does not use Light/Dark/Glassmorphism variants.
+- Added automatic 5-background generation pipeline for Production Brief.
+- Added embedded Milestone light/dark logo assets; master uses Milestone branding + six-color palette.
+- Palette controls now include native color-picker controls plus synchronized HEX inputs.
+- Brand Template behavior remains unchanged, including product references and variant selection.

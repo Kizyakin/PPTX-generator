@@ -499,3 +499,68 @@ Visual-language notes: {notes}
 User comment: {comment or 'none'}
 ABSOLUTE RULE: NO additional slide text, NO GENERATED LOGOS, NO UI, NO labels/captions outside authentic product packaging.
 """.strip()
+
+
+def build_production_opening_prompt(brand: str, website: str, palette: list[str], notes: str) -> str:
+    return f"""
+Create a premium 16:9 OPENING SLIDE BACKGROUND for a production brief for the brand {brand}.
+The attached image is the official brand logo and may be used ONLY as a visual identity reference. Do not draw, recreate or bake the logo into the background; PowerPoint will place the real editable logo separately.
+
+Official website: {website}
+Palette: {', '.join(palette)}
+Visual-language research: {notes}
+
+GOAL:
+Build a confident agency-grade branded environment, not a generic advertising KV. Extract recognizable shapes, geometry, materials, gradients, patterns and spatial behavior from the brand language.
+
+COMPOSITION:
+- keep a calm title/logo zone in the upper-left area;
+- use brand elements to create depth and hierarchy, mainly around the perimeter and on the right side;
+- no products unless they are abstracted as non-identifiable brand materials/shapes;
+- presentation-ready, contemporary, editorial, non-stock;
+- enough negative space for future editable PowerPoint text.
+
+ABSOLUTE RULES:
+NO TEXT, NO LETTERS, NO NUMBERS, NO GENERATED LOGO, NO UI, NO CAPTIONS, NO MOCKUP SLIDE FRAMES.
+Output landscape 16:9.
+""".strip()
+
+
+def build_production_content_prompt(brand: str, palette: list[str], notes: str, version: int) -> str:
+    layout = (
+        "CONTENT A: keep roughly 60–65% of the slide visually quiet for dense editable text/tables; concentrate branded elements on the right edge and corners."
+        if version == 1 else
+        "CONTENT B: create an alternate composition with a larger visual zone and about 45–50% calm space for editable text; move branded elements to a different side/axis than Content A."
+    )
+    return f"""
+Transform the attached opening background into a 16:9 CONTENT SLIDE BACKGROUND for {brand}.
+It must feel like the SAME production-brief design system, but it cannot be a duplicate of the opening slide.
+{layout}
+Palette: {', '.join(palette)}
+Visual-language notes: {notes}
+
+Keep brand shapes/materials subtle enough that real production information, tables, scripts and technical requirements can be placed on top.
+ABSOLUTE RULES: NO TEXT, NO LETTERS, NO NUMBERS, NO LOGOS, NO UI, NO PRODUCTS, NO FAKE CHARTS.
+""".strip()
+
+
+def build_production_divider_prompt(brand: str, palette: list[str], notes: str) -> str:
+    return f"""
+Transform the attached opening background into a 16:9 SECTION DIVIDER for a {brand} production brief.
+Use the same brand DNA, palette and material language but make the composition more dramatic and iconic than the content slides.
+Keep a very large clean central area for an editable section title. Decorative elements may frame the center from edges/corners.
+Palette: {', '.join(palette)}
+Visual-language notes: {notes}
+ABSOLUTE RULES: NO TEXT, NO LETTERS, NO NUMBERS, NO GENERATED LOGO, NO UI.
+""".strip()
+
+
+def build_production_closing_prompt(brand: str, palette: list[str], notes: str) -> str:
+    return f"""
+Transform the attached opening background into a 16:9 CLOSING SLIDE for a {brand} production brief.
+It must feel like the visual conclusion of the same deck: cleaner and more resolved, with a calm central zone for the real brand logo that PowerPoint will place separately.
+Keep recognizable brand elements mainly around the perimeter. Do not introduce new visual metaphors.
+Palette: {', '.join(palette)}
+Visual-language notes: {notes}
+ABSOLUTE RULES: NO TEXT, NO LETTERS, NO NUMBERS, NO GENERATED LOGO, NO UI, NO PRODUCTS.
+""".strip()
