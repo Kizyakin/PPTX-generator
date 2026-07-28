@@ -51,3 +51,9 @@
 - The final JSON payload is measured and kept under a conservative 760 KB safety budget to avoid the provider backend 1 MiB task-document limit.
 - Original uploaded files are never modified.
 - Renderful connection test now uses the documented `/api/v1/account/balance` endpoint instead of the removed/non-public `/models` endpoint.
+
+## Renderful reference URL fix (v4)
+- Replaced Renderful `data:` URL reference images with temporary public JPEG URLs served by the app.
+- Uses `PUBLIC_BASE_URL` when provided, otherwise Render's automatic `RENDER_EXTERNAL_URL` / `RENDER_EXTERNAL_HOSTNAME`.
+- Added an unguessable, time-limited `/api/renderful-ref/{token}.jpg` route, exempt from Basic Auth only for these generated references.
+- This addresses downstream `File type not supported` errors from Seedream 4.5 Edit Sequential while keeping originals untouched.

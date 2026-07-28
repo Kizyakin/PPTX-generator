@@ -5,6 +5,8 @@ import mimetypes
 import time
 import io
 import json
+import os
+import secrets
 from pathlib import Path
 
 import httpx
@@ -12,6 +14,7 @@ from openai import OpenAI
 from PIL import Image, ImageOps
 
 from .provider_settings import ProviderSettings, load_settings
+from .config import DATA_DIR
 
 
 def _settings() -> ProviderSettings:
@@ -351,12 +354,11 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
 
 
 def _renderful_api_root(s: ProviderSettings) -> str:
-    """Return Renderful's documented API root.
+    """Return the official Renderful API root.
 
-    Older builds let users persist full or malformed Renderful endpoints in the
-    editable Base URL field. For the Renderful adapter we intentionally ignore
-    those stale/custom values so generation, polling and balance checks cannot
-    drift to `/generations/uploads`, another host, or another API version.
+    Older builds allowed the Base URL field to persist stale or malformed
+    endpoints. Renderful transport is intentionally pinned to the documented
+    API host so saved UI settings cannot route generation or polling elsewhere.
     """
     return "https://api.renderful.ai/api/v1"
 
@@ -368,150 +370,139 @@ def _renderful_generation_endpoint(s: ProviderSettings) -> str:
     return f"{_renderful_api_root(s)}/generations"
 
 
-def _renderful_encode_reference(path: Path, target_bytes: int, max_side: int = 1600) -> str:
-    """Return a compact JPEG data URL that fits roughly within target_bytes.
+def _renderful_public_base() -> str:
+    """Public URL Renderful can fetch temporary reference files from.
 
-    Renderful stores the whole generation request in a backend document capped at
-    about 1 MiB. Base64 expands binary data by ~33%, so raw local images can make
-    an otherwise valid request fail with Firestore INVALID_ARGUMENT. We only
-    compress the in-memory reference copy; the user's original file is untouched.
+    Render sets RENDER_EXTERNAL_URL automatically for web services. PUBLIC_BASE_URL
+    is supported as an override for custom domains or other hosts.
     """
-    target_bytes = max(24_000, int(target_bytes))
-    with Image.open(path) as src:
-        image = ImageOps.exif_transpose(src).convert("RGB")
+    base = (os.getenv("PUBLIC_BASE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not base:
+        host = (os.getenv("RENDER_EXTERNAL_HOSTNAME") or "").strip()
+        if host:
+            base = f"https://{host}"
+    return base
 
-    # Start from a useful reference resolution and reduce progressively.
-    longest = max(image.size)
+
+def _renderful_prepare_reference(path: Path, max_side: int = 1800) -> Path:
+    """Create a browser/provider-friendly JPEG copy for Renderful URL ingestion."""
+    ref_dir = DATA_DIR.parent / "renderful_refs"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(24).replace("-", "").replace("_", "")
+    out = ref_dir / f"{token}.jpg"
+
+    with Image.open(path) as src:
+        work = ImageOps.exif_transpose(src).convert("RGB")
+    longest = max(work.size)
     if longest > max_side:
         scale = max_side / longest
-        image = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS)
-
-    best = b""
-    work = image
-    for _ in range(8):
-        for quality in (82, 72, 62, 52, 42, 34, 28):
-            buf = io.BytesIO()
-            work.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
-            data = buf.getvalue()
-            if not best or len(data) < len(best):
-                best = data
-            if len(data) <= target_bytes:
-                encoded = base64.b64encode(data).decode("ascii")
-                return f"data:image/jpeg;base64,{encoded}"
-        if max(work.size) <= 420:
-            break
-        work = work.resize((max(1, round(work.width * 0.78)), max(1, round(work.height * 0.78))), Image.Resampling.LANCZOS)
-
-    encoded = base64.b64encode(best).decode("ascii")
-    return f"data:image/jpeg;base64,{encoded}"
+        work = work.resize((max(1, round(work.width * scale)), max(1, round(work.height * scale))), Image.Resampling.LANCZOS)
+    work.save(out, format="JPEG", quality=88, optimize=True, progressive=False)
+    return out
 
 
-def _renderful_payload(s: ProviderSettings, inputs: list[Path], prompt: str) -> dict:
-    # Keep substantial headroom below Renderful's observed 1,048,576-byte backend
-    # document limit for task metadata, status fields and provider-side wrapping.
-    max_json_bytes = 760_000
+def _renderful_reference_urls(inputs: list[Path]) -> tuple[list[str], list[Path]]:
     refs = inputs[:10]
     if not refs:
         raise RuntimeError("Renderful image-to-image: нет reference images")
+    base = _renderful_public_base()
+    if not base:
+        raise RuntimeError(
+            "Renderful требует публичные URL для reference images. На Render они создаются автоматически; "
+            "для другого хостинга задай PUBLIC_BASE_URL=https://адрес-приложения."
+        )
+    prepared = [_renderful_prepare_reference(p) for p in refs]
+    urls = [f"{base}/api/renderful-ref/{p.name}" for p in prepared]
+    return urls, prepared
 
-    # Base64 costs ~4/3 of the JPEG bytes. Allocate a shared binary budget so the
-    # total request stays bounded even with many references.
-    prompt_overhead = len(prompt.encode("utf-8")) + 12_000
-    binary_budget = max(180_000, int((max_json_bytes - prompt_overhead) * 0.72))
-    per_image = max(32_000, binary_budget // len(refs))
-    references = [_renderful_encode_reference(p, per_image) for p in refs]
 
-    payload = {
+def _renderful_payload(s: ProviderSettings, inputs: list[Path], prompt: str) -> tuple[dict, list[Path]]:
+    # Renderful's model playground accepts pasted image URLs. Data URLs are accepted
+    # by the task document but can fail later in the provider worker as unsupported
+    # files. Serve short-lived JPEG copies from this web app instead.
+    references, prepared = _renderful_reference_urls(inputs)
+    return {
         "type": "image-to-image",
         "model": s.image_model,
         "prompt": prompt,
         "images": references,
-    }
-
-    # Measure actual JSON bytes. If metadata/encoding still pushes us over budget,
-    # recompress all references more aggressively until the request is safe.
-    for _ in range(5):
-        actual = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if actual <= max_json_bytes:
-            return payload
-        per_image = max(22_000, int(per_image * 0.72))
-        references = [_renderful_encode_reference(p, per_image, max_side=1280) for p in refs]
-        payload["images"] = references
-
-    actual = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    if actual > max_json_bytes:
-        raise RuntimeError(
-            f"Renderful: reference payload слишком большой даже после оптимизации ({actual:,} bytes; "
-            f"безопасный предел {max_json_bytes:,} bytes). "
-            "Уменьши число референсов или используй более лёгкие изображения."
-        )
-    return payload
+    }, prepared
 
 def _renderful_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, output: Path) -> Path:
     base = _renderful_api_root(s)
     generation_endpoint = _renderful_generation_endpoint(s)
     headers = {"Authorization": f"Bearer {s.api_key}", "Content-Type": "application/json"}
-    with httpx.Client(timeout=120.0) as http:
-        payload = _renderful_payload(s, inputs, prompt)
-        references = payload["images"]
-        r = http.post(generation_endpoint, headers=headers, json=payload)
-        if r.status_code >= 400 and r.status_code in {400, 422}:
-            # Some single-reference models use a singular image field. Retry only
-            # validation failures, before any task ID can have been created.
-            if len(references) == 1:
-                variants = [
-                    {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image": references[0]},
-                    {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image_url": references[0]},
-                ]
-                for alt in variants:
-                    r = http.post(generation_endpoint, headers=headers, json=alt)
-                    if r.status_code < 400:
-                        break
-        if r.status_code >= 400:
-            detail = r.text[:900].strip()
-            if r.status_code in {400, 413, 422}:
-                raise RuntimeError(
-                    "Renderful отклонил reference image payload. "
-                    f"Модель: {s.image_model}. Endpoint: {generation_endpoint}. "
-                    "Приложение передало локальные изображения напрямую как data URL, "
-                    "поскольку публичного /uploads endpoint у Renderful нет. "
-                    f"Ответ Renderful: {detail}"
-                )
-            raise _friendly_http_error(r.status_code, r.text, "Renderful")
-        task = _response_json(r, "Renderful submit")
-        task_data = task.get("data") if isinstance(task.get("data"), dict) else task
-        task_id = task_data.get("id") or task_data.get("generation_id") or task.get("id")
-        if not task_id:
-            raise RuntimeError(f"Renderful submit вернул неожиданный ответ: {str(task)[:700]}")
+    prepared_refs: list[Path] = []
+    try:
+        with httpx.Client(timeout=120.0) as http:
+            payload, prepared_refs = _renderful_payload(s, inputs, prompt)
+            references = payload["images"]
+            r = http.post(generation_endpoint, headers=headers, json=payload)
+            if r.status_code >= 400 and r.status_code in {400, 422}:
+                # Some single-reference models use a singular image field. Retry only
+                # validation failures, before any task ID can have been created.
+                if len(references) == 1:
+                    variants = [
+                        {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image": references[0]},
+                        {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image_url": references[0]},
+                    ]
+                    for alt in variants:
+                        r = http.post(generation_endpoint, headers=headers, json=alt)
+                        if r.status_code < 400:
+                            break
+            if r.status_code >= 400:
+                detail = r.text[:900].strip()
+                if r.status_code in {400, 413, 422}:
+                    raise RuntimeError(
+                        "Renderful отклонил reference image payload. "
+                        f"Модель: {s.image_model}. Endpoint: {generation_endpoint}. "
+                        "Приложение передало reference images как временные публичные JPEG URL. "
+                        f"Ответ Renderful: {detail}"
+                    )
+                raise _friendly_http_error(r.status_code, r.text, "Renderful")
+            task = _response_json(r, "Renderful submit")
+            task_data = task.get("data") if isinstance(task.get("data"), dict) else task
+            task_id = task_data.get("id") or task_data.get("generation_id") or task.get("id")
+            if not task_id:
+                raise RuntimeError(f"Renderful submit вернул неожиданный ответ: {str(task)[:700]}")
 
-        interval = 3.0
-        deadline = time.time() + 360
-        while time.time() < deadline:
-            rr = http.get(f"{base}/generations/{task_id}", headers={"Authorization": f"Bearer {s.api_key}"})
-            if rr.status_code >= 400:
-                raise _friendly_http_error(rr.status_code, rr.text, "Renderful")
-            result = _response_json(rr, "Renderful result")
-            data = result.get("data") if isinstance(result.get("data"), dict) else result
-            status = str(data.get("status") or "").lower()
-            if status == "completed":
-                outputs = data.get("outputs") or data.get("output") or data.get("results") or []
-                if isinstance(outputs, str):
-                    outputs = [outputs]
-                if isinstance(outputs, dict):
-                    outputs = outputs.get("urls") or outputs.get("images") or [outputs.get("url")]
-                url = next((x.get("url") if isinstance(x, dict) else x for x in outputs if x), None)
-                if not url:
-                    raise RuntimeError("Renderful completed без output URL")
-                img = http.get(str(url), timeout=120.0)
-                if img.status_code >= 400:
-                    raise _friendly_http_error(img.status_code, img.text, "Renderful output")
-                output.write_bytes(img.content)
-                return output
-            if status in {"failed", "cancelled", "canceled"}:
-                raise RuntimeError(data.get("error") or data.get("message") or f"Renderful task ended with {status}")
-            time.sleep(interval)
-            interval = min(8.0, interval + 1.0)
-    raise TimeoutError("Renderful: generation timeout")
+            interval = 3.0
+            deadline = time.time() + 360
+            while time.time() < deadline:
+                rr = http.get(f"{base}/generations/{task_id}", headers={"Authorization": f"Bearer {s.api_key}"})
+                if rr.status_code >= 400:
+                    raise _friendly_http_error(rr.status_code, rr.text, "Renderful")
+                result = _response_json(rr, "Renderful result")
+                data = result.get("data") if isinstance(result.get("data"), dict) else result
+                status = str(data.get("status") or "").lower()
+                if status == "completed":
+                    outputs = data.get("outputs") or data.get("output") or data.get("results") or []
+                    if isinstance(outputs, str):
+                        outputs = [outputs]
+                    if isinstance(outputs, dict):
+                        outputs = outputs.get("urls") or outputs.get("images") or [outputs.get("url")]
+                    url = next((x.get("url") if isinstance(x, dict) else x for x in outputs if x), None)
+                    if not url:
+                        raise RuntimeError("Renderful completed без output URL")
+                    img = http.get(str(url), timeout=120.0)
+                    if img.status_code >= 400:
+                        raise _friendly_http_error(img.status_code, img.text, "Renderful output")
+                    output.write_bytes(img.content)
+                    return output
+                if status in {"failed", "cancelled", "canceled"}:
+                    raise RuntimeError(data.get("error") or data.get("message") or f"Renderful task ended with {status}")
+                time.sleep(interval)
+                interval = min(8.0, interval + 1.0)
+        raise TimeoutError("Renderful: generation timeout")
+    finally:
+        # Reference URLs only need to live while Renderful is processing the task.
+        # Remove them immediately after success/failure/timeout; age-based cleanup
+        # remains as a crash/restart fallback.
+        for ref in prepared_refs:
+            try:
+                ref.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _image_edit(inputs: list[Path], prompt: str, output: Path) -> Path:

@@ -57,7 +57,7 @@ APP_PASSWORD = os.getenv("APP_PASSWORD", "")
 async def basic_auth(request: Request, call_next):
     # Leave auth disabled for local development unless APP_PASSWORD is set.
     # On a public deployment (including Render), set APP_PASSWORD to protect provider keys and generation endpoints.
-    if not APP_PASSWORD or request.url.path == "/api/health":
+    if not APP_PASSWORD or request.url.path == "/api/health" or request.url.path.startswith("/api/renderful-ref/"):
         return await call_next(request)
     auth = request.headers.get("Authorization", "")
     if auth.startswith("Basic "):
@@ -120,11 +120,38 @@ def cleanup_old_jobs() -> None:
                 shutil.rmtree(child, ignore_errors=True)
         except OSError:
             pass
+    ref_dir = DATA_DIR.parent / "renderful_refs"
+    if ref_dir.exists():
+        for ref in ref_dir.glob("*.jpg"):
+            try:
+                if ref.stat().st_mtime < cutoff:
+                    ref.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @app.get("/")
 def index():
     return FileResponse(STATIC_DIR / "index.html")
+
+
+
+
+@app.get("/api/renderful-ref/{filename}")
+def renderful_reference(filename: str):
+    # Public but unguessable, short-lived image URL used only so Renderful can
+    # fetch local references. Restrict strictly to generated JPEG token names.
+    if not re.fullmatch(r"[A-Za-z0-9]{20,80}\.jpg", filename):
+        raise HTTPException(404, "Reference not found")
+    ref_dir = DATA_DIR.parent / "renderful_refs"
+    path = ref_dir / filename
+    if not path.exists() or not path.is_file():
+        raise HTTPException(404, "Reference not found")
+    # Keep URLs useful during a generation but remove stale assets aggressively.
+    if time.time() - path.stat().st_mtime > 2 * 60 * 60:
+        path.unlink(missing_ok=True)
+        raise HTTPException(404, "Reference expired")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
 
 
 @app.get("/api/health")

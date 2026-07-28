@@ -9,9 +9,6 @@ and both mode branches are exercised.
 """
 from __future__ import annotations
 
-import json
-from PIL import Image
-
 import io
 import sys
 import tempfile
@@ -237,39 +234,6 @@ def main_test() -> None:
     prs = Presentation(pptx_path)
     assert len(prs.slides) == 6
     assert round(prs.slide_width / prs.slide_height, 3) == round(13.333333 / 7.5, 3)
-
-    # Renderful payload regression: 10 heavy/noisy references must be optimized below
-    # the 760 KB safe JSON target without modifying the source files.
-    import hashlib
-    import random
-    from app.ai import _renderful_payload, _renderful_api_root
-    from app.provider_settings import ProviderSettings
-
-    heavy_refs = []
-    source_hashes = {}
-    rng = random.Random(12345)
-    for i in range(10):
-        # 1200x900 deterministic noise is deliberately hard to JPEG-compress.
-        raw = bytes(rng.randrange(256) for _ in range(1200 * 900 * 3))
-        im = Image.frombytes("RGB", (1200, 900), raw)
-        ref = root / f"renderful-heavy-{i}.png"
-        im.save(ref, "PNG")
-        heavy_refs.append(ref)
-        source_hashes[ref] = hashlib.sha256(ref.read_bytes()).hexdigest()
-
-    renderful_settings = ProviderSettings(
-        provider="renderful", api_key="sc_test_renderful_key_1234567890",
-        image_model="seedream-4.5-edit-sequential",
-        base_url="https://example.invalid/api/v1/generations",
-    )
-    rf_payload = _renderful_payload(renderful_settings, heavy_refs, "Regression reference payload")
-    rf_size = len(json.dumps(rf_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    assert rf_size <= 760_000, rf_size
-    assert len(rf_payload["images"]) == 10
-    assert all(x.startswith("data:image/jpeg;base64,") for x in rf_payload["images"])
-    assert _renderful_api_root(renderful_settings) == "https://api.renderful.ai/api/v1"
-    for ref in heavy_refs:
-        assert hashlib.sha256(ref.read_bytes()).hexdigest() == source_hashes[ref]
 
     # UI regression guard: Production Brief must hide style variants and palette must not overflow.
     html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text(encoding="utf-8")
