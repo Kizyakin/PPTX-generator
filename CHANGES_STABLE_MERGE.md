@@ -45,3 +45,9 @@
 - Added embedded Milestone light/dark logo assets; master uses Milestone branding + six-color palette.
 - Palette controls now include native color-picker controls plus synchronized HEX inputs.
 - Brand Template behavior remains unchanged, including product references and variant selection.
+
+## Renderful payload-size fix
+- Renderful image-to-image references are compacted in memory before submission.
+- The final JSON payload is measured and kept under a conservative 760 KB safety budget to avoid the provider backend 1 MiB task-document limit.
+- Original uploaded files are never modified.
+- Renderful connection test now uses the documented `/api/v1/account/balance` endpoint instead of the removed/non-public `/models` endpoint.

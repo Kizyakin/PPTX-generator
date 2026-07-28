@@ -3,10 +3,13 @@ from __future__ import annotations
 import base64
 import mimetypes
 import time
+import io
+import json
 from pathlib import Path
 
 import httpx
 from openai import OpenAI
+from PIL import Image, ImageOps
 
 from .provider_settings import ProviderSettings, load_settings
 
@@ -348,21 +351,14 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
 
 
 def _renderful_api_root(s: ProviderSettings) -> str:
-    """Return the Renderful API root, tolerating users pasting a full endpoint.
+    """Return Renderful's documented API root.
 
-    The UI keeps Base URL editable. Older builds could therefore persist
-    `.../api/v1/generations` in the Base URL field, which made uploads resolve to
-    the invalid `.../generations/uploads` path. Normalize it here so existing
-    saved settings self-heal without the user having to edit JSON on disk.
+    Older builds let users persist full or malformed Renderful endpoints in the
+    editable Base URL field. For the Renderful adapter we intentionally ignore
+    those stale/custom values so generation, polling and balance checks cannot
+    drift to `/generations/uploads`, another host, or another API version.
     """
-    raw = (s.base_url or "https://api.renderful.ai/api/v1").strip().rstrip("/")
-    for suffix in ("/generations", "/uploads", "/models"):
-        if raw.endswith(suffix):
-            raw = raw[: -len(suffix)]
-            break
-    if raw == "https://api.renderful.ai":
-        raw += "/api/v1"
-    return raw.rstrip("/")
+    return "https://api.renderful.ai/api/v1"
 
 
 def _renderful_generation_endpoint(s: ProviderSettings) -> str:
@@ -372,34 +368,92 @@ def _renderful_generation_endpoint(s: ProviderSettings) -> str:
     return f"{_renderful_api_root(s)}/generations"
 
 
-def _renderful_data_url(path: Path) -> str:
-    """Encode a local reference image as a data URL for Renderful generations.
+def _renderful_encode_reference(path: Path, target_bytes: int, max_side: int = 1600) -> str:
+    """Return a compact JPEG data URL that fits roughly within target_bytes.
 
-    Renderful's public API currently documents /generations but no standalone
-    upload endpoint. Image-to-image model pages expose URL inputs, and data URLs
-    let the local app send references without requiring a public file host.
+    Renderful stores the whole generation request in a backend document capped at
+    about 1 MiB. Base64 expands binary data by ~33%, so raw local images can make
+    an otherwise valid request fail with Firestore INVALID_ARGUMENT. We only
+    compress the in-memory reference copy; the user's original file is untouched.
     """
-    import base64
-    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{encoded}"
+    target_bytes = max(24_000, int(target_bytes))
+    with Image.open(path) as src:
+        image = ImageOps.exif_transpose(src).convert("RGB")
 
+    # Start from a useful reference resolution and reduce progressively.
+    longest = max(image.size)
+    if longest > max_side:
+        scale = max_side / longest
+        image = image.resize((max(1, round(image.width * scale)), max(1, round(image.height * scale))), Image.Resampling.LANCZOS)
+
+    best = b""
+    work = image
+    for _ in range(8):
+        for quality in (82, 72, 62, 52, 42, 34, 28):
+            buf = io.BytesIO()
+            work.save(buf, format="JPEG", quality=quality, optimize=True, progressive=True)
+            data = buf.getvalue()
+            if not best or len(data) < len(best):
+                best = data
+            if len(data) <= target_bytes:
+                encoded = base64.b64encode(data).decode("ascii")
+                return f"data:image/jpeg;base64,{encoded}"
+        if max(work.size) <= 420:
+            break
+        work = work.resize((max(1, round(work.width * 0.78)), max(1, round(work.height * 0.78))), Image.Resampling.LANCZOS)
+
+    encoded = base64.b64encode(best).decode("ascii")
+    return f"data:image/jpeg;base64,{encoded}"
+
+
+def _renderful_payload(s: ProviderSettings, inputs: list[Path], prompt: str) -> dict:
+    # Keep substantial headroom below Renderful's observed 1,048,576-byte backend
+    # document limit for task metadata, status fields and provider-side wrapping.
+    max_json_bytes = 760_000
+    refs = inputs[:10]
+    if not refs:
+        raise RuntimeError("Renderful image-to-image: нет reference images")
+
+    # Base64 costs ~4/3 of the JPEG bytes. Allocate a shared binary budget so the
+    # total request stays bounded even with many references.
+    prompt_overhead = len(prompt.encode("utf-8")) + 12_000
+    binary_budget = max(180_000, int((max_json_bytes - prompt_overhead) * 0.72))
+    per_image = max(32_000, binary_budget // len(refs))
+    references = [_renderful_encode_reference(p, per_image) for p in refs]
+
+    payload = {
+        "type": "image-to-image",
+        "model": s.image_model,
+        "prompt": prompt,
+        "images": references,
+    }
+
+    # Measure actual JSON bytes. If metadata/encoding still pushes us over budget,
+    # recompress all references more aggressively until the request is safe.
+    for _ in range(5):
+        actual = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        if actual <= max_json_bytes:
+            return payload
+        per_image = max(22_000, int(per_image * 0.72))
+        references = [_renderful_encode_reference(p, per_image, max_side=1280) for p in refs]
+        payload["images"] = references
+
+    actual = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if actual > max_json_bytes:
+        raise RuntimeError(
+            f"Renderful: reference payload слишком большой даже после оптимизации ({actual:,} bytes; "
+            f"безопасный предел {max_json_bytes:,} bytes). "
+            "Уменьши число референсов или используй более лёгкие изображения."
+        )
+    return payload
 
 def _renderful_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, output: Path) -> Path:
     base = _renderful_api_root(s)
     generation_endpoint = _renderful_generation_endpoint(s)
     headers = {"Authorization": f"Bearer {s.api_key}", "Content-Type": "application/json"}
     with httpx.Client(timeout=120.0) as http:
-        references = [_renderful_data_url(p) for p in inputs]
-        payload = {
-            "type": "image-to-image",
-            "model": s.image_model,
-            "prompt": prompt,
-            # Renderful model schema for Seedream edit exposes top-level `images`.
-            # No public /uploads endpoint is documented, so local files are embedded
-            # as data URLs instead of being uploaded to a non-existent route.
-            "images": references,
-        }
+        payload = _renderful_payload(s, inputs, prompt)
+        references = payload["images"]
         r = http.post(generation_endpoint, headers=headers, json=payload)
         if r.status_code >= 400 and r.status_code in {400, 422}:
             # Some single-reference models use a singular image field. Retry only
@@ -512,17 +566,17 @@ def test_provider(settings: ProviderSettings) -> dict:
         if settings.provider == "renderful":
             with httpx.Client(timeout=30.0) as http:
                 r = http.get(
-                    "https://api.renderful.ai/api/v1/models",
-                    params={"type": "image-to-image"},
+                    f"{_renderful_api_root(settings)}/account/balance",
                     headers={"Authorization": f"Bearer {settings.api_key}"},
                 )
                 if r.status_code >= 400:
                     raise _friendly_http_error(r.status_code, r.text, "Renderful")
-                body = _response_json(r, "Renderful models")
-            raw = body.get("data") or body.get("models") or []
-            if isinstance(raw, dict):
-                raw = raw.get("models") or raw.get("items") or raw.get("data") or []
-            return {"ok": True, "message": f"Renderful подключён · image-to-image моделей: {len(raw) if isinstance(raw, list) else 'доступны'}"}
+                body = _response_json(r, "Renderful balance")
+            balance = body.get("balance")
+            if balance is None and isinstance(body.get("data"), dict):
+                balance = body["data"].get("balance") or body["data"].get("credits")
+            suffix = f" · баланс: {balance}" if balance is not None else ""
+            return {"ok": True, "message": f"Renderful подключён{suffix}"}
         if settings.provider == "gemini":
             text = _gemini_text(settings, "Reply with exactly: OK")
         else:
