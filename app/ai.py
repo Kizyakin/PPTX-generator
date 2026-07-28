@@ -348,14 +348,21 @@ def _wavespeed_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
 
 
 def _renderful_api_root(s: ProviderSettings) -> str:
-    """Return Renderful's official API root.
+    """Return the Renderful API root, tolerating users pasting a full endpoint.
 
-    Older builds allowed a stale/full endpoint to be persisted in ``base_url``
-    (for example ``.../api/v1/generations``), which could produce invalid paths
-    such as ``.../generations/uploads``. Renderful is a first-party preset, so its
-    transport must never depend on an editable or stale Base URL value.
+    The UI keeps Base URL editable. Older builds could therefore persist
+    `.../api/v1/generations` in the Base URL field, which made uploads resolve to
+    the invalid `.../generations/uploads` path. Normalize it here so existing
+    saved settings self-heal without the user having to edit JSON on disk.
     """
-    return "https://api.renderful.ai/api/v1"
+    raw = (s.base_url or "https://api.renderful.ai/api/v1").strip().rstrip("/")
+    for suffix in ("/generations", "/uploads", "/models"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+            break
+    if raw == "https://api.renderful.ai":
+        raw += "/api/v1"
+    return raw.rstrip("/")
 
 
 def _renderful_generation_endpoint(s: ProviderSettings) -> str:
@@ -365,27 +372,17 @@ def _renderful_generation_endpoint(s: ProviderSettings) -> str:
     return f"{_renderful_api_root(s)}/generations"
 
 
-def _renderful_upload(http: httpx.Client, s: ProviderSettings, path: Path) -> str:
-    endpoint = f"{_renderful_api_root(s)}/uploads"
-    with path.open("rb") as f:
-        r = http.post(
-            endpoint,
-            headers={"Authorization": f"Bearer {s.api_key}"},
-            files={"file": (path.name, f, mimetypes.guess_type(path.name)[0] or "application/octet-stream")},
-        )
-    if r.status_code >= 400:
-        detail = r.text[:500].strip()
-        if r.status_code == 404:
-            raise RuntimeError(
-                f"Renderful upload: 404 на {endpoint}. "
-                f"Проверь Base URL; ожидается https://api.renderful.ai/api/v1. Ответ: {detail or 'Not Found'}"
-            )
-        raise _friendly_http_error(r.status_code, r.text, "Renderful upload")
-    body = _response_json(r, "Renderful upload")
-    url = body.get("url") or (body.get("data") or {}).get("url")
-    if not url:
-        raise RuntimeError(f"Renderful upload вернул неожиданный ответ: {str(body)[:600]}")
-    return str(url)
+def _renderful_data_url(path: Path) -> str:
+    """Encode a local reference image as a data URL for Renderful generations.
+
+    Renderful's public API currently documents /generations but no standalone
+    upload endpoint. Image-to-image model pages expose URL inputs, and data URLs
+    let the local app send references without requiring a public file host.
+    """
+    import base64
+    mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
 
 
 def _renderful_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, output: Path) -> Path:
@@ -393,25 +390,40 @@ def _renderful_image_edit(s: ProviderSettings, inputs: list[Path], prompt: str, 
     generation_endpoint = _renderful_generation_endpoint(s)
     headers = {"Authorization": f"Bearer {s.api_key}", "Content-Type": "application/json"}
     with httpx.Client(timeout=120.0) as http:
-        uploaded = [_renderful_upload(http, s, p) for p in inputs]
+        references = [_renderful_data_url(p) for p in inputs]
         payload = {
             "type": "image-to-image",
             "model": s.image_model,
             "prompt": prompt,
-            # Renderful multi-reference image models expose `images`; the default
-            # Seedream edit preset supports up to 10 references.
-            "images": uploaded,
+            # Renderful model schema for Seedream edit exposes top-level `images`.
+            # No public /uploads endpoint is documented, so local files are embedded
+            # as data URLs instead of being uploaded to a non-existent route.
+            "images": references,
         }
         r = http.post(generation_endpoint, headers=headers, json=payload)
+        if r.status_code >= 400 and r.status_code in {400, 422}:
+            # Some single-reference models use a singular image field. Retry only
+            # validation failures, before any task ID can have been created.
+            if len(references) == 1:
+                variants = [
+                    {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image": references[0]},
+                    {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image_url": references[0]},
+                ]
+                for alt in variants:
+                    r = http.post(generation_endpoint, headers=headers, json=alt)
+                    if r.status_code < 400:
+                        break
         if r.status_code >= 400:
-            # A few single-reference models use image_url instead of images. If exactly one
-            # reference was supplied, retry only the rejected validation request with that
-            # documented field. A 4xx validation error does not represent a queued generation.
-            if len(uploaded) == 1 and r.status_code in {400, 422}:
-                alt = {"type": "image-to-image", "model": s.image_model, "prompt": prompt, "image_url": uploaded[0]}
-                r = http.post(generation_endpoint, headers=headers, json=alt)
-            if r.status_code >= 400:
-                raise _friendly_http_error(r.status_code, r.text, "Renderful")
+            detail = r.text[:900].strip()
+            if r.status_code in {400, 413, 422}:
+                raise RuntimeError(
+                    "Renderful отклонил reference image payload. "
+                    f"Модель: {s.image_model}. Endpoint: {generation_endpoint}. "
+                    "Приложение передало локальные изображения напрямую как data URL, "
+                    "поскольку публичного /uploads endpoint у Renderful нет. "
+                    f"Ответ Renderful: {detail}"
+                )
+            raise _friendly_http_error(r.status_code, r.text, "Renderful")
         task = _response_json(r, "Renderful submit")
         task_data = task.get("data") if isinstance(task.get("data"), dict) else task
         task_id = task_data.get("id") or task_data.get("generation_id") or task.get("id")
