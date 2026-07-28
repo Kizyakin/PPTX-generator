@@ -173,6 +173,12 @@ def main_test() -> None:
     assert len(prs.slides) == 6
     assert round(prs.slide_width / prs.slide_height, 3) == round(13.333333 / 7.5, 3)
 
+    # UI regression guard: Production Brief must hide style variants and palette must not overflow.
+    html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text(encoding="utf-8")
+    assert ".hidden{display:none!important}" in html
+    assert "grid-template-columns:repeat(6,minmax(0,1fr))" in html
+    assert "$('#variantsWrap').classList.toggle('hidden',prod)" in html
+
     # Server-side validation must not rely on the browser.
     r = client.post(
         "/api/analyze",
